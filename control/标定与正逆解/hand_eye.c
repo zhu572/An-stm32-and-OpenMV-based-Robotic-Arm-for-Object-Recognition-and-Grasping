@@ -1,158 +1,108 @@
 /**
  * @file    hand_eye.c
- * @brief   固定姿态多点手眼标定实现（相机 3D 点 -> 基座坐标）
+ * @brief   固定姿态手眼标定实现（像素 -> 基座 XY 平面单应）
  *
  * 求解方法：
- *   1. 求两组点的质心，把点对去中心化；
- *   2. 构造 3x3 协方差矩阵 S = sum(p_i * q_i^T)；
- *   3. 用 Horn 四元数法构造 4x4 对称矩阵 N，Jacobi 迭代求最大特征值
- *      对应的特征向量，得到旋转四元数；
- *   4. 四元数转旋转矩阵 R，平移 t = q_centroid - R * p_centroid；
- *   5. 计算残差 RMS，并用正解得到的相机中心校验 t。
+ *   1. 对像素坐标和基座坐标分别做 Hartley 归一化，改善数值条件；
+ *   2. 由 x = (h0 u + h1 v + h2) / (h6 u + h7 v + 1)
+ *          y = (h3 u + h4 v + h5) / (h6 u + h7 v + 1)
+ *      展开成 8 个未知数的线性方程，用最小二乘（法方程）求解；
+ *   3. 反归一化得到最终单应矩阵 H；
+ *   4. 计算标定点残差 RMS，并用正解记录标定姿态下的相机中心。
  *
- * 只依赖 math.h，适合直接放进单片机工程。
+ * 只依赖 math.h，C89 兼容。
+ *
+ * 上机注意：
+ *   STM32 默认栈只有 1KB，标定用的 8x8 法方程和多个 3x3 临时矩阵如果都放
+ *   栈上会溢出，因此这些大缓冲改为文件静态区。hand_eye_calibrate() 因此
+ *   不可重入（单线程调用没有问题，标定过程本来就不会并发）。
  */
 #include "hand_eye.h"
 #include <math.h>
 
+/* 标定用的大缓冲：放静态区以降低栈占用（见文件头说明） */
+static double s_AtA[8][8];
+static double s_Atb[8];
+static double s_h[8];
+static double s_row[8];
+static double s_Tp[3][3];
+static double s_Tb_inv[3][3];
+static double s_Hn[3][3];
+static double s_H[3][3];
+static double s_tmp[3][3];
+
 /**
- * @brief 判断点集是否退化（重合或共线）
- *
- * 找到距离最远的两点作为直线，检查其余点到该直线的最大距离。
- * 阈值 1e-6 cm^2 约等于偏离直线 0.001 cm。
- *
- * @return 1 退化；0 正常
+ * @brief 3x3 矩阵乘法 C = A * B
  */
-static int hand_eye_points_degenerate(float pts[][3], int n)
+static void hand_eye_mat3_mul(double A[3][3],
+                              double B[3][3],
+                              double C[3][3])
 {
-    int i, j, i0 = 0, i1 = 1;
-    double maxd2 = -1.0;
-    double dx, dy, dz, d2, line2;
-    double vx, vy, vz, cx, cy, cz, area2, max_area2 = 0.0;
-
-    if (n < 3) {
-        return 1;
-    }
-
-    /* 找距离最远的一对点 */
-    for (i = 0; i < n; i++) {
-        for (j = i + 1; j < n; j++) {
-            dx = (double)pts[j][0] - (double)pts[i][0];
-            dy = (double)pts[j][1] - (double)pts[i][1];
-            dz = (double)pts[j][2] - (double)pts[i][2];
-            d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 > maxd2) {
-                maxd2 = d2;
-                i0 = i;
-                i1 = j;
+    int i, j, k;
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) {
+            C[i][j] = 0.0;
+            for (k = 0; k < 3; k++) {
+                C[i][j] += A[i][k] * B[k][j];
             }
         }
     }
-    if (maxd2 < 1e-12) {
-        return 1;                   /* 所有点重合 */
-    }
-
-    dx = (double)pts[i1][0] - (double)pts[i0][0];
-    dy = (double)pts[i1][1] - (double)pts[i0][1];
-    dz = (double)pts[i1][2] - (double)pts[i0][2];
-    line2 = dx * dx + dy * dy + dz * dz;
-
-    /* 各点到直线的距离平方 = |v x d|^2 / |d|^2 */
-    for (i = 0; i < n; i++) {
-        vx = (double)pts[i][0] - (double)pts[i0][0];
-        vy = (double)pts[i][1] - (double)pts[i0][1];
-        vz = (double)pts[i][2] - (double)pts[i0][2];
-
-        cx = vy * dz - vz * dy;
-        cy = vz * dx - vx * dz;
-        cz = vx * dy - vy * dx;
-        area2 = (cx * cx + cy * cy + cz * cz) / line2;
-        if (area2 > max_area2) {
-            max_area2 = area2;
-        }
-    }
-
-    return (max_area2 < 1e-6) ? 1 : 0;
 }
 
 /**
- * @brief 对称 4x4 矩阵的 Jacobi 特征分解
+ * @brief 解 8 元线性方程组 A x = b（高斯消元，列主元）
  *
- * 输入 A（会被修改），输出 V；A 的对角线为特征值，V 的列为特征向量。
+ * @return 1 成功；0 奇异
  */
-static void hand_eye_jacobi4(double A[4][4], double V[4][4])
+static int hand_eye_solve8(double A[8][8], double b[8], double x[8])
 {
-    int i, j, p, q, sweep;
-    double T[4][4];
-    double off, theta, t, c, s, apq, vip, viq;
+    int i, j, k, p;
+    double maxv, tmp, factor, sum;
 
-    for (i = 0; i < 4; i++) {
-        for (j = 0; j < 4; j++) {
-            V[i][j] = (i == j) ? 1.0 : 0.0;
+    for (k = 0; k < 8; k++) {
+        p = k;
+        maxv = fabs(A[k][k]);
+        for (i = k + 1; i < 8; i++) {
+            if (fabs(A[i][k]) > maxv) {
+                maxv = fabs(A[i][k]);
+                p = i;
+            }
+        }
+        if (maxv < 1e-12) {
+            return 0;
+        }
+        if (p != k) {
+            for (j = 0; j < 8; j++) {
+                tmp = A[k][j];
+                A[k][j] = A[p][j];
+                A[p][j] = tmp;
+            }
+            tmp = b[k];
+            b[k] = b[p];
+            b[p] = tmp;
+        }
+
+        for (i = k + 1; i < 8; i++) {
+            factor = A[i][k] / A[k][k];
+            if (factor == 0.0) {
+                continue;
+            }
+            for (j = k; j < 8; j++) {
+                A[i][j] -= factor * A[k][j];
+            }
+            b[i] -= factor * b[k];
         }
     }
 
-    for (sweep = 0; sweep < 50; sweep++) {
-        off = 0.0;
-        for (p = 0; p < 4; p++) {
-            for (q = p + 1; q < 4; q++) {
-                off += A[p][q] * A[p][q];
-            }
+    for (i = 7; i >= 0; i--) {
+        sum = b[i];
+        for (j = i + 1; j < 8; j++) {
+            sum -= A[i][j] * x[j];
         }
-        if (off < 1e-24) {
-            break;
-        }
-
-        for (p = 0; p < 3; p++) {
-            for (q = p + 1; q < 4; q++) {
-                apq = A[p][q];
-                if (fabs(apq) < 1e-15) {
-                    continue;
-                }
-
-                theta = (A[q][q] - A[p][p]) / (2.0 * apq);
-                if (theta >= 0.0) {
-                    t = 1.0 / (theta + sqrt(theta * theta + 1.0));
-                } else {
-                    t = -1.0 / (-theta + sqrt(theta * theta + 1.0));
-                }
-                c = 1.0 / sqrt(t * t + 1.0);
-                s = t * c;
-
-                /* T = A * J（只改第 p、q 列） */
-                for (i = 0; i < 4; i++) {
-                    for (j = 0; j < 4; j++) {
-                        T[i][j] = A[i][j];
-                    }
-                }
-                for (i = 0; i < 4; i++) {
-                    T[i][p] = c * A[i][p] - s * A[i][q];
-                    T[i][q] = s * A[i][p] + c * A[i][q];
-                }
-
-                /* A = J^T * T（只改第 p、q 行） */
-                for (j = 0; j < 4; j++) {
-                    A[p][j] = c * T[p][j] - s * T[q][j];
-                    A[q][j] = s * T[p][j] + c * T[q][j];
-                }
-                for (i = 0; i < 4; i++) {
-                    if (i != p && i != q) {
-                        for (j = 0; j < 4; j++) {
-                            A[i][j] = T[i][j];
-                        }
-                    }
-                }
-
-                /* V = V * J */
-                for (i = 0; i < 4; i++) {
-                    vip = V[i][p];
-                    viq = V[i][q];
-                    V[i][p] = c * vip - s * viq;
-                    V[i][q] = s * vip + c * viq;
-                }
-            }
-        }
+        x[i] = sum / A[i][i];
     }
+
+    return 1;
 }
 
 void hand_eye_init(HandEyeCalib *calib)
@@ -164,189 +114,199 @@ void hand_eye_init(HandEyeCalib *calib)
     }
 
     for (i = 0; i < 3; i++) {
-        calib->t[i] = 0.0f;
-        calib->fk_camera[i] = 0.0f;
         for (j = 0; j < 3; j++) {
-            calib->R[i][j] = (i == j) ? 1.0f : 0.0f;
+            calib->H[i][j] = (i == j) ? 1.0 : 0.0;
         }
+        calib->camera_center[i] = 0.0f;
     }
-    calib->pos_error = 0.0f;
+    calib->plane_z = HAND_EYE_GRASP_Z;
     calib->rms_error = 0.0f;
     calib->point_count = 0;
     calib->valid = 0;
 }
 
-int hand_eye_calibrate(float cam_pts[][3],
-                       float base_pts[][3],
-                       int n,
-                       float j1, float j2, float j3, float j4,
-                       HandEyeCalib *calib)
+int hand_eye_set_plane_z(HandEyeCalib *calib, float z)
 {
-    double cam_c[3] = {0.0, 0.0, 0.0};
-    double base_c[3] = {0.0, 0.0, 0.0};
-    double Sxx = 0.0, Sxy = 0.0, Sxz = 0.0;
-    double Syx = 0.0, Syy = 0.0, Syz = 0.0;
-    double Szx = 0.0, Szy = 0.0, Szz = 0.0;
-    double N[4][4];
-    double V[4][4];
-    double q[4];
-    double R[3][3];
-    double t[3];
-    double px, py, pz, qx, qy, qz;
-    double norm, rms, ex, ey, ez;
-    double fk[3];
-    float fkf[3];
-    int i, j, k;
-
-    if (cam_pts == 0 || base_pts == 0 || calib == 0) {
+    if (calib == 0) {
         return HAND_EYE_ERR_ARG;
     }
-    if (n < 3 || n > HAND_EYE_MAX_POINTS) {
-        return HAND_EYE_ERR_POINTS;
+    calib->plane_z = z;
+    return HAND_EYE_OK;
+}
+
+int hand_eye_calibrate(HandEyeCalib *calib,
+                       const float pix_pts[][2],
+                       const float base_xy[][2],
+                       int n,
+                       float j1, float j2, float j3, float j4)
+{
+    double u0 = 0.0, v0 = 0.0, x0 = 0.0, y0 = 0.0;
+    double d, s1, s2;
+    double un, vn, xn, yn;
+    double rms, w, px, py, ex, ey;
+    float fk[3];
+    int i, j, k;
+
+    if (calib == 0 || pix_pts == 0 || base_xy == 0) {
+        return HAND_EYE_ERR_ARG;
     }
-    if (hand_eye_points_degenerate(cam_pts, n) ||
-        hand_eye_points_degenerate(base_pts, n)) {
-        hand_eye_init(calib);
-        return HAND_EYE_ERR_DEGENERATE;
+    if (n < 4 || n > HAND_EYE_MAX_POINTS) {
+        return HAND_EYE_ERR_POINTS;
     }
 
     hand_eye_init(calib);
 
     /* 1. 质心 */
     for (i = 0; i < n; i++) {
-        cam_c[0] += (double)cam_pts[i][0];
-        cam_c[1] += (double)cam_pts[i][1];
-        cam_c[2] += (double)cam_pts[i][2];
-        base_c[0] += (double)base_pts[i][0];
-        base_c[1] += (double)base_pts[i][1];
-        base_c[2] += (double)base_pts[i][2];
+        u0 += (double)pix_pts[i][0];
+        v0 += (double)pix_pts[i][1];
+        x0 += (double)base_xy[i][0];
+        y0 += (double)base_xy[i][1];
     }
-    cam_c[0] /= (double)n;
-    cam_c[1] /= (double)n;
-    cam_c[2] /= (double)n;
-    base_c[0] /= (double)n;
-    base_c[1] /= (double)n;
-    base_c[2] /= (double)n;
+    u0 /= (double)n;
+    v0 /= (double)n;
+    x0 /= (double)n;
+    y0 /= (double)n;
 
-    /* 2. 协方差 S = sum((p - pc) * (q - qc)^T) */
+    /* 2. 平均距离与归一化尺度 */
+    d = 0.0;
     for (i = 0; i < n; i++) {
-        px = (double)cam_pts[i][0] - cam_c[0];
-        py = (double)cam_pts[i][1] - cam_c[1];
-        pz = (double)cam_pts[i][2] - cam_c[2];
-        qx = (double)base_pts[i][0] - base_c[0];
-        qy = (double)base_pts[i][1] - base_c[1];
-        qz = (double)base_pts[i][2] - base_c[2];
-
-        Sxx += px * qx;
-        Sxy += px * qy;
-        Sxz += px * qz;
-        Syx += py * qx;
-        Syy += py * qy;
-        Syz += py * qz;
-        Szx += pz * qx;
-        Szy += pz * qy;
-        Szz += pz * qz;
+        double du = (double)pix_pts[i][0] - u0;
+        double dv = (double)pix_pts[i][1] - v0;
+        d += sqrt(du * du + dv * dv);
     }
-
-    /* 3. Horn 四元数法的 4x4 对称矩阵 */
-    N[0][0] =  Sxx + Syy + Szz;
-    N[0][1] =  Syz - Szy;
-    N[0][2] =  Szx - Sxz;
-    N[0][3] =  Sxy - Syx;
-
-    N[1][0] =  N[0][1];
-    N[1][1] =  Sxx - Syy - Szz;
-    N[1][2] =  Sxy + Syx;
-    N[1][3] =  Szx + Sxz;
-
-    N[2][0] =  N[0][2];
-    N[2][1] =  N[1][2];
-    N[2][2] = -Sxx + Syy - Szz;
-    N[2][3] =  Syz + Szy;
-
-    N[3][0] =  N[0][3];
-    N[3][1] =  N[1][3];
-    N[3][2] =  N[2][3];
-    N[3][3] = -Sxx - Syy + Szz;
-
-    /* 4. 最大特征值对应的特征向量 = 旋转四元数 (w,x,y,z) */
-    hand_eye_jacobi4(N, V);
-    k = 0;
-    for (i = 1; i < 4; i++) {
-        if (N[i][i] > N[k][k]) {
-            k = i;
-        }
-    }
-    q[0] = V[0][k];
-    q[1] = V[1][k];
-    q[2] = V[2][k];
-    q[3] = V[3][k];
-
-    norm = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (norm < 1e-12) {
+    d /= (double)n;
+    if (d < 1e-9) {
         return HAND_EYE_ERR_DEGENERATE;
     }
-    q[0] /= norm;
-    q[1] /= norm;
-    q[2] /= norm;
-    q[3] /= norm;
+    s1 = sqrt(2.0) / d;
 
-    /* 5. 四元数 -> 旋转矩阵 */
-    R[0][0] = 1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]);
-    R[0][1] = 2.0 * (q[1] * q[2] - q[0] * q[3]);
-    R[0][2] = 2.0 * (q[1] * q[3] + q[0] * q[2]);
+    d = 0.0;
+    for (i = 0; i < n; i++) {
+        double dx = (double)base_xy[i][0] - x0;
+        double dy = (double)base_xy[i][1] - y0;
+        d += sqrt(dx * dx + dy * dy);
+    }
+    d /= (double)n;
+    if (d < 1e-9) {
+        return HAND_EYE_ERR_DEGENERATE;
+    }
+    s2 = sqrt(2.0) / d;
 
-    R[1][0] = 2.0 * (q[1] * q[2] + q[0] * q[3]);
-    R[1][1] = 1.0 - 2.0 * (q[1] * q[1] + q[3] * q[3]);
-    R[1][2] = 2.0 * (q[2] * q[3] - q[0] * q[1]);
+    s_Tp[0][0] = s1; s_Tp[0][1] = 0.0; s_Tp[0][2] = -s1 * u0;
+    s_Tp[1][0] = 0.0; s_Tp[1][1] = s1; s_Tp[1][2] = -s1 * v0;
+    s_Tp[2][0] = 0.0; s_Tp[2][1] = 0.0; s_Tp[2][2] = 1.0;
 
-    R[2][0] = 2.0 * (q[1] * q[3] - q[0] * q[2]);
-    R[2][1] = 2.0 * (q[2] * q[3] + q[0] * q[1]);
-    R[2][2] = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
+    s_Tb_inv[0][0] = 1.0 / s2; s_Tb_inv[0][1] = 0.0; s_Tb_inv[0][2] = x0;
+    s_Tb_inv[1][0] = 0.0; s_Tb_inv[1][1] = 1.0 / s2; s_Tb_inv[1][2] = y0;
+    s_Tb_inv[2][0] = 0.0; s_Tb_inv[2][1] = 0.0; s_Tb_inv[2][2] = 1.0;
 
-    /* 6. 平移 t = q_centroid - R * p_centroid */
-    t[0] = base_c[0] - (R[0][0] * cam_c[0] + R[0][1] * cam_c[1] + R[0][2] * cam_c[2]);
-    t[1] = base_c[1] - (R[1][0] * cam_c[0] + R[1][1] * cam_c[1] + R[1][2] * cam_c[2]);
-    t[2] = base_c[2] - (R[2][0] * cam_c[0] + R[2][1] * cam_c[1] + R[2][2] * cam_c[2]);
+    /* 3. 法方程 AtA * h = Atb */
+    for (i = 0; i < 8; i++) {
+        s_Atb[i] = 0.0;
+        for (j = 0; j < 8; j++) {
+            s_AtA[i][j] = 0.0;
+        }
+    }
 
-    /* 7. 残差 RMS */
+    for (i = 0; i < n; i++) {
+        un = ((double)pix_pts[i][0] - u0) * s1;
+        vn = ((double)pix_pts[i][1] - v0) * s1;
+        xn = ((double)base_xy[i][0] - x0) * s2;
+        yn = ((double)base_xy[i][1] - y0) * s2;
+
+        /* x 方程 */
+        for (j = 0; j < 8; j++) {
+            s_row[j] = 0.0;
+        }
+        s_row[0] = un;
+        s_row[1] = vn;
+        s_row[2] = 1.0;
+        s_row[6] = -xn * un;
+        s_row[7] = -xn * vn;
+
+        for (j = 0; j < 8; j++) {
+            s_Atb[j] += s_row[j] * xn;
+            for (k = 0; k < 8; k++) {
+                s_AtA[j][k] += s_row[j] * s_row[k];
+            }
+        }
+
+        /* y 方程 */
+        for (j = 0; j < 8; j++) {
+            s_row[j] = 0.0;
+        }
+        s_row[3] = un;
+        s_row[4] = vn;
+        s_row[5] = 1.0;
+        s_row[6] = -yn * un;
+        s_row[7] = -yn * vn;
+
+        for (j = 0; j < 8; j++) {
+            s_Atb[j] += s_row[j] * yn;
+            for (k = 0; k < 8; k++) {
+                s_AtA[j][k] += s_row[j] * s_row[k];
+            }
+        }
+    }
+
+    if (!hand_eye_solve8(s_AtA, s_Atb, s_h)) {
+        return HAND_EYE_ERR_DEGENERATE;
+    }
+
+    s_Hn[0][0] = s_h[0]; s_Hn[0][1] = s_h[1]; s_Hn[0][2] = s_h[2];
+    s_Hn[1][0] = s_h[3]; s_Hn[1][1] = s_h[4]; s_Hn[1][2] = s_h[5];
+    s_Hn[2][0] = s_h[6]; s_Hn[2][1] = s_h[7]; s_Hn[2][2] = 1.0;
+
+    /* 4. 反归一化：H = Tb^-1 * Hn * Tp */
+    hand_eye_mat3_mul(s_Tb_inv, s_Hn, s_tmp);
+    hand_eye_mat3_mul(s_tmp, s_Tp, s_H);
+
+    if (fabs(s_H[2][2]) < 1e-12) {
+        return HAND_EYE_ERR_DEGENERATE;
+    }
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) {
+            s_H[i][j] /= s_H[2][2];
+        }
+    }
+
+    /* 5. 残差 RMS */
     rms = 0.0;
     for (i = 0; i < n; i++) {
-        px = (double)cam_pts[i][0];
-        py = (double)cam_pts[i][1];
-        pz = (double)cam_pts[i][2];
+        w = s_H[2][0] * (double)pix_pts[i][0]
+          + s_H[2][1] * (double)pix_pts[i][1]
+          + s_H[2][2];
+        if (fabs(w) < 1e-12) {
+            return HAND_EYE_ERR_DEGENERATE;
+        }
+        px = (s_H[0][0] * (double)pix_pts[i][0]
+            + s_H[0][1] * (double)pix_pts[i][1]
+            + s_H[0][2]) / w;
+        py = (s_H[1][0] * (double)pix_pts[i][0]
+            + s_H[1][1] * (double)pix_pts[i][1]
+            + s_H[1][2]) / w;
 
-        ex = R[0][0] * px + R[0][1] * py + R[0][2] * pz + t[0]
-           - (double)base_pts[i][0];
-        ey = R[1][0] * px + R[1][1] * py + R[1][2] * pz + t[1]
-           - (double)base_pts[i][1];
-        ez = R[2][0] * px + R[2][1] * py + R[2][2] * pz + t[2]
-           - (double)base_pts[i][2];
-        rms += ex * ex + ey * ey + ez * ez;
+        ex = px - (double)base_xy[i][0];
+        ey = py - (double)base_xy[i][1];
+        rms += ex * ex + ey * ey;
     }
     rms = sqrt(rms / (double)n);
 
-    /* 8. 正解相机中心，作为安装尺寸的参考 */
+    /* 6. 正解相机中心（标定姿态） */
     if (arm_camera_fk(j1, j2, j3, j4,
-                      &fkf[0], &fkf[1], &fkf[2]) != ARM_FK_OK) {
+                      &fk[0], &fk[1], &fk[2]) != ARM_FK_OK) {
         return HAND_EYE_ERR_ARG;
     }
-    fk[0] = (double)fkf[0];
-    fk[1] = (double)fkf[1];
-    fk[2] = (double)fkf[2];
 
-    /* 9. 输出 */
+    /* 7. 输出 */
     for (i = 0; i < 3; i++) {
-        calib->t[i] = (float)t[i];
-        calib->fk_camera[i] = (float)fk[i];
         for (j = 0; j < 3; j++) {
-            calib->R[i][j] = (float)R[i][j];
+            calib->H[i][j] = s_H[i][j];
         }
+        calib->camera_center[i] = fk[i];
     }
-    calib->pos_error = (float)sqrt(
-        (t[0] - fk[0]) * (t[0] - fk[0]) +
-        (t[1] - fk[1]) * (t[1] - fk[1]) +
-        (t[2] - fk[2]) * (t[2] - fk[2]));
+    calib->plane_z = HAND_EYE_GRASP_Z;
     calib->rms_error = (float)rms;
     calib->point_count = n;
     calib->valid = 1;
@@ -354,25 +314,56 @@ int hand_eye_calibrate(float cam_pts[][3],
     return HAND_EYE_OK;
 }
 
-int hand_eye_camera_to_base(const HandEyeCalib *calib,
-                            const float cam[3],
-                            float base[3])
+int hand_eye_calibrate_default(HandEyeCalib *calib)
 {
-    int i;
+    /* 按 “18.-3” = (18,-3)、“22.6” = (22,6) 解析 */
+    static const float pix_pts[4][2] = {
+        { 76.0f,  82.0f},
+        {131.0f,  73.0f},
+        {111.0f,  45.0f},
+        { 51.0f,  77.0f}
+    };
+    static const float base_xy[4][2] = {
+        {18.0f, -3.0f},
+        {22.0f,  6.0f},
+        {23.0f,  5.0f},
+        {22.0f,  5.0f}
+    };
 
-    if (calib == 0 || cam == 0 || base == 0) {
+    return hand_eye_calibrate(calib, pix_pts, base_xy, 4,
+                              0.0f, 45.0f, 90.0f, -90.0f);
+}
+
+int hand_eye_pixel_to_base(const HandEyeCalib *calib,
+                           float u, float v,
+                           float *x, float *y, float *z)
+{
+    double w, px, py;
+
+    if (calib == 0 || x == 0 || y == 0 || z == 0) {
         return HAND_EYE_ERR_ARG;
     }
     if (!calib->valid) {
         return HAND_EYE_ERR_NOT_CALIBRATED;
     }
 
-    for (i = 0; i < 3; i++) {
-        base[i] = calib->R[i][0] * cam[0]
-                + calib->R[i][1] * cam[1]
-                + calib->R[i][2] * cam[2]
-                + calib->t[i];
+    w = calib->H[2][0] * (double)u
+      + calib->H[2][1] * (double)v
+      + calib->H[2][2];
+    if (fabs(w) < 1e-12) {
+        return HAND_EYE_ERR_DEGENERATE;
     }
+
+    px = (calib->H[0][0] * (double)u
+        + calib->H[0][1] * (double)v
+        + calib->H[0][2]) / w;
+    py = (calib->H[1][0] * (double)u
+        + calib->H[1][1] * (double)v
+        + calib->H[1][2]) / w;
+
+    *x = (float)px;
+    *y = (float)py;
+    *z = calib->plane_z;
 
     return HAND_EYE_OK;
 }
